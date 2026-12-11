@@ -1,43 +1,68 @@
 # Ram-Altman (macOS)
 
-**A bash script that writes to Sam Altman once a day to report the RAM he missed.**
+Report unused Mac RAM to Sam Altman — jokingly.
 
-macOS port of the original [Ram-Altman](https://github.com/IainKay/ram-altman).
+## Really easy install (recommended)
 
-| Version | Minimum OS |
-|--------|------------|
-| **CLI** (`ram-altman.sh`) | **OS X 10.9 Mavericks** and later |
-| **GUI** (`gui/`) | **macOS 10.13 High Sierra** and later |
-
-## CLI — Quick start
+**GUI (dummy-proof app in Applications):**
 
 ```bash
-git clone https://github.com/jjmoc1214-plus/ram-altman-mac.git
-cd ram-altman-mac
-chmod +x ram-altman.sh
-
-./ram-altman.sh --status     # your real RAM numbers
-./ram-altman.sh --dry-run    # preview a joke email (no sending)
-./ram-altman.sh --setup      # config + optional daily launchd job
+curl -fsSL https://raw.githubusercontent.com/jjmoc1214-plus/ram-altman-mac/main/install-gui.sh | bash
 ```
 
-No config needed for `--status` or `--dry-run`.
-
-## GUI — Dummy-proof app
-
-A separate AppKit app (does **not** use the CLI):
+Or after cloning:
 
 ```bash
-cd gui
-open Package.swift   # Xcode → My Mac → Run
+./install-gui.sh
 ```
 
-See [gui/README.md](gui/README.md).
+That detects your macOS version, installs the matching build, and puts **Ram-Altman.app** in your Applications folder. Double-click to open.
 
-## Requirements notes
+**CLI only:**
 
-- **CLI** stays on `/bin/bash` 3.2-style syntax so it runs on OS X 10.9+.
-- **GUI** uses AppKit (not SwiftUI) so the deployment target can be macOS 10.13 High Sierra.
+```bash
+curl -fsSL https://raw.githubusercontent.com/jjmoc1214-plus/ram-altman-mac/main/install-cli.sh | bash
+```
+
+## Version matrix
+
+### CLI (`cli/`)
+
+| Folder | macOS range |
+|--------|-------------|
+| `cli/10.9-10.11` | OS X 10.9 Mavericks – 10.11 El Capitan |
+| `cli/10.12-10.15` | macOS 10.12 Sierra – 10.15 Catalina |
+| `cli/11-14` | macOS 11 Big Sur – 14 Sonoma |
+| `cli/15-27` | macOS 15 Sequoia – 27 |
+
+### GUI (`gui/`)
+
+| Folder | macOS range |
+|--------|-------------|
+| `gui/10.13-11` | macOS 10.13 High Sierra – 11 Big Sur |
+| `gui/12-15` | macOS 12 Monterey – 15 Sequoia |
+| `gui/26-27` | macOS 26 – 27 |
+
+Installers pick the right folder automatically.
+
+## What the GUI does
+
+- Shows your RAM in plain English
+- One big **Preview email** button (sends nothing)
+- **Refresh**, **Settings**, optional daily check
+- No Terminal needed after install
+
+## Manual use
+
+```bash
+# CLI
+./cli/15-27/ram-altman.sh --status
+./cli/15-27/ram-altman.sh --dry-run
+./cli/15-27/ram-altman.sh --setup
+
+# GUI sources (developers)
+open gui/12-15/Package.swift
+```
 
 ## License
 
