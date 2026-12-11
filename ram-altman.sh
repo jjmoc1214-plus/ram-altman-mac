@@ -3,118 +3,85 @@
 # ram-altman.sh - track RAM usage and, at most once a day, tell Sam Altman
 # when this Mac has RAM to spare.
 #
-# Usage:
-#   ram-altman.sh            Log a sample and send the daily email if due
-#   ram-altman.sh --status   Print current memory figures and exit
-#   ram-altman.sh --dry-run  Print the email that would be sent and exit
-#
-# Launchd / cron (every 5 minutes):
-#   */5 * * * * /path/to/ram-altman.sh
+# Quick start:
+#   ./ram-altman.sh --status
+#   ./ram-altman.sh --dry-run
+#   ./ram-altman.sh --setup          # interactive config + optional launchd
 #
 # How "used" is worked out on macOS:
 #   available ≈ (free + inactive + speculative + purgeable) pages
 #   used = total - available
-#
-#   This mirrors the spirit of Linux MemAvailable: memory the system can
-#   hand to new programs without swapping. Wired and active pages count
-#   as used; free/inactive/speculative/purgeable count as available.
 
 set -euo pipefail
 
-# ----- Settings: fill these in -----------------------------------------------
-RECIPIENT="${RAM_ALTMAN_TO:-}"             # Who receives the email
-SENDER="${RAM_ALTMAN_FROM:-}"              # A real address you can send from
-SENDER_NAME="${RAM_ALTMAN_FROM_NAME:-}"    # Display name, optional
-THRESHOLD_PCT="${RAM_ALTMAN_THRESHOLD:-10}" # Email when available is above this
-# -----------------------------------------------------------------------------
-
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ram-altman"
+CONFIG_FILE="$CONFIG_DIR/config"
 STATE_DIR="${RAM_ALTMAN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ram-altman}"
 USAGE_LOG="$STATE_DIR/usage.csv"
 LAST_SENT_FILE="$STATE_DIR/last_sent"
-MAX_LOG_BYTES=$((10 * 1024 * 1024))   # Trim the log once it passes 10 MiB
+LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.ram-altman.plist"
+MAX_LOG_BYTES=$((10 * 1024 * 1024))
 LOG_LINES_TO_KEEP=50000
 
-# cron/launchd PATH often leaves out the directories sendmail lives in.
 export PATH="$PATH:/usr/sbin:/sbin"
+
+# Load config file if present (env vars still win)
+if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+fi
+
+RECIPIENT="${RAM_ALTMAN_TO:-}"
+SENDER="${RAM_ALTMAN_FROM:-}"
+SENDER_NAME="${RAM_ALTMAN_FROM_NAME:-}"
+THRESHOLD_PCT="${RAM_ALTMAN_THRESHOLD:-10}"
 
 die() {
     printf 'ram-altman: %s\n' "$*" >&2
     exit 1
 }
 
-# Portable random integer 0..n-1 (no shuf required)
 rand_index() {
-    local n=$1
-    echo $(( RANDOM % n ))
+    echo $(( RANDOM % $1 ))
 }
 
-# Sets: total_kb, available_kb, used_kb, free_kb, cache_kb, available_pct
 read_memory() {
     if [[ "$(uname -s)" != "Darwin" ]]; then
-        die "this is the macOS port (ram-altman-mac). On Linux use the original: https://github.com/IainKay/ram-altman"
+        die "this is the macOS port. On Linux use: https://github.com/IainKay/ram-altman"
     fi
 
-    # Total physical RAM in bytes → kilobytes
     local total_bytes
     total_bytes=$(sysctl -n hw.memsize 2>/dev/null) || die "cannot read hw.memsize"
     total_kb=$(( total_bytes / 1024 ))
     (( total_kb > 0 )) || die "hw.memsize returned zero"
 
-    # Page size (usually 4096 on Intel, 16384 on Apple Silicon)
     local page_size
     page_size=$(pagesize 2>/dev/null || sysctl -n hw.pagesize)
 
-    # Parse vm_stat. Output lines look like:
-    #   Pages free:                               12345.
-    #   Pages inactive:                           67890.
-    local free_pages inactive_pages speculative_pages purgeable_pages
-    free_pages=0
-    inactive_pages=0
-    speculative_pages=0
-    purgeable_pages=0
+    local free_pages=0 inactive_pages=0 speculative_pages=0 purgeable_pages=0
 
     while IFS= read -r line; do
         case "$line" in
             "Pages free:"*)
-                free_pages=${line##*: }
-                free_pages=${free_pages%.}
-                free_pages=${free_pages// /}
-                ;;
+                free_pages=${line##*: }; free_pages=${free_pages%.}; free_pages=${free_pages// /} ;;
             "Pages inactive:"*)
-                inactive_pages=${line##*: }
-                inactive_pages=${inactive_pages%.}
-                inactive_pages=${inactive_pages// /}
-                ;;
+                inactive_pages=${line##*: }; inactive_pages=${inactive_pages%.}; inactive_pages=${inactive_pages// /} ;;
             "Pages speculative:"*)
-                speculative_pages=${line##*: }
-                speculative_pages=${speculative_pages%.}
-                speculative_pages=${speculative_pages// /}
-                ;;
+                speculative_pages=${line##*: }; speculative_pages=${speculative_pages%.}; speculative_pages=${speculative_pages// /} ;;
             "Pages purgeable:"*)
-                purgeable_pages=${line##*: }
-                purgeable_pages=${purgeable_pages%.}
-                purgeable_pages=${purgeable_pages// /}
-                ;;
+                purgeable_pages=${line##*: }; purgeable_pages=${purgeable_pages%.}; purgeable_pages=${purgeable_pages// /} ;;
         esac
     done < <(vm_stat)
 
-    # Available ≈ memory that can be given to new processes without swapping
-    local available_pages
-    available_pages=$(( free_pages + inactive_pages + speculative_pages + purgeable_pages ))
+    local available_pages=$(( free_pages + inactive_pages + speculative_pages + purgeable_pages ))
     available_kb=$(( available_pages * page_size / 1024 ))
-
-    # Safety: never claim more available than total
-    if (( available_kb > total_kb )); then
-        available_kb=$total_kb
-    fi
+    if (( available_kb > total_kb )); then available_kb=$total_kb; fi
 
     used_kb=$(( total_kb - available_kb ))
     free_kb=$(( free_pages * page_size / 1024 ))
-    # "Cache" display: reclaimable pages (inactive + speculative + purgeable)
     cache_kb=$(( (inactive_pages + speculative_pages + purgeable_pages) * page_size / 1024 ))
-
-    available_pct=$(awk -v a="$available_kb" -v t="$total_kb" \
-        'BEGIN { printf "%.1f", a * 100 / t }')
+    available_pct=$(awk -v a="$available_kb" -v t="$total_kb" 'BEGIN { printf "%.1f", a * 100 / t }')
 }
 
 to_gib() {
@@ -126,31 +93,25 @@ is_over_threshold() {
 }
 
 print_status() {
-    printf 'Total:      %s\n' "$(to_gib "$total_kb")"
-    printf 'Used:       %s\n' "$(to_gib "$used_kb")"
-    printf 'Available:  %s (%s%%)\n' "$(to_gib "$available_kb")" "$available_pct"
-    printf '  Free:     %s\n' "$(to_gib "$free_kb")"
+    printf 'Total:         %s\n' "$(to_gib "$total_kb")"
+    printf 'Used:          %s\n' "$(to_gib "$used_kb")"
+    printf 'Available:     %s (%s%%)\n' "$(to_gib "$available_kb")" "$available_pct"
+    printf '  Free:        %s\n' "$(to_gib "$free_kb")"
     printf '  Reclaimable: %s\n' "$(to_gib "$cache_kb")"
 }
 
 log_sample() {
-    [[ -f "$USAGE_LOG" ]] ||
-        echo 'timestamp,total_kb,used_kb,available_kb,available_pct' > "$USAGE_LOG"
+    mkdir -p "$STATE_DIR"
+    [[ -f "$USAGE_LOG" ]] || echo 'timestamp,total_kb,used_kb,available_kb,available_pct' > "$USAGE_LOG"
     printf '%s,%s,%s,%s,%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
         "$total_kb" "$used_kb" "$available_kb" "$available_pct" >> "$USAGE_LOG"
 
     if (( $(wc -c < "$USAGE_LOG") > MAX_LOG_BYTES )); then
-        {
-            head -n 1 "$USAGE_LOG"
-            tail -n "$LOG_LINES_TO_KEEP" "$USAGE_LOG"
-        } > "$USAGE_LOG.tmp"
+        { head -n 1 "$USAGE_LOG"; tail -n "$LOG_LINES_TO_KEEP" "$USAGE_LOG"; } > "$USAGE_LOG.tmp"
         mv "$USAGE_LOG.tmp" "$USAGE_LOG"
     fi
 }
 
-# Deals out every option once, in random order, before any can come up again.
-# Prints an index from 0 to count-1. A dry run changes nothing on disk.
-# Portable: no shuf required.
 pick() {
     local name=$1 count=$2 bag last next i
     if [[ -n "${DRY_RUN:-}" ]]; then
@@ -158,9 +119,9 @@ pick() {
         return
     fi
 
+    mkdir -p "$STATE_DIR"
     bag="$STATE_DIR/bag_$name"
     if [[ ! -s "$bag" ]]; then
-        # Build a shuffled list of 0..count-1 using Fisher-Yates in bash
         local -a indices=()
         for (( i=0; i<count; i++ )); do indices[i]=$i; done
         for (( i=count-1; i>0; i-- )); do
@@ -171,7 +132,6 @@ pick() {
         done
         printf '%s\n' "${indices[@]}" > "$bag"
 
-        # Stop the last pick of the old round opening the new one.
         last=$(cat "$bag.last" 2>/dev/null || true)
         if [[ "$(head -n 1 "$bag")" == "$last" ]] && (( count > 1 )); then
             { tail -n +2 "$bag"; head -n 1 "$bag"; } > "$bag.tmp"
@@ -183,8 +143,6 @@ pick() {
     tail -n +2 "$bag" > "$bag.tmp"
     mv "$bag.tmp" "$bag"
     echo "$next" > "$bag.last"
-
-    # Covers the template lists being shortened after the bag was dealt.
     (( next < count )) || next=$(rand_index "$count")
     echo "$next"
 }
@@ -272,9 +230,136 @@ send_email() {
         printf '%s\n' "$email_body" | mail -s "$email_subject" "$RECIPIENT"
     else
         echo 'ram-altman: no sendmail, msmtp or mail command found' >&2
-        echo '  (on macOS you can install msmtp via Homebrew: brew install msmtp)' >&2
+        echo '  tip: brew install msmtp' >&2
         return 1
     fi
+}
+
+do_setup() {
+    echo "Ram-Altman setup"
+    echo "----------------"
+    echo
+
+    mkdir -p "$CONFIG_DIR"
+
+    local to from name threshold
+    printf "Email recipient (To): "
+    read -r to
+    printf "Your email (From): "
+    read -r from
+    printf "Your name (optional, Enter to skip): "
+    read -r name
+    printf "Threshold %% available before emailing [10]: "
+    read -r threshold
+    threshold=${threshold:-10}
+
+    [[ -n "$to" ]] || die "recipient is required"
+    [[ -n "$from" ]] || die "from address is required"
+
+    cat > "$CONFIG_FILE" <<EOF
+# Ram-Altman config (~/.config/ram-altman/config)
+RAM_ALTMAN_TO="$to"
+RAM_ALTMAN_FROM="$from"
+RAM_ALTMAN_FROM_NAME="$name"
+RAM_ALTMAN_THRESHOLD=$threshold
+EOF
+
+    echo
+    echo "Saved config to $CONFIG_FILE"
+
+    printf "Install a launchd job to run every 5 minutes? [y/N] "
+    read -r answer
+    if [[ "$answer" =~ ^[Yy]$ ]]; then
+        install_agent
+    else
+        echo
+        echo "Done. Try:"
+        echo "  $SCRIPT_PATH --status"
+        echo "  $SCRIPT_PATH --dry-run"
+        echo "  $SCRIPT_PATH            # send for real (once/day max)"
+    fi
+}
+
+install_agent() {
+    [[ -f "$CONFIG_FILE" ]] || die "run --setup first (no config found)"
+
+    mkdir -p "$HOME/Library/LaunchAgents"
+
+    # Unload existing if present
+    if [[ -f "$LAUNCH_AGENT" ]]; then
+        launchctl bootout "gui/$(id -u)/com.ram-altman" 2>/dev/null || true
+        launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
+    fi
+
+    cat > "$LAUNCH_AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ram-altman</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>$SCRIPT_PATH</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$STATE_DIR/launchd.out</string>
+    <key>StandardErrorPath</key>
+    <string>$STATE_DIR/launchd.err</string>
+</dict>
+</plist>
+EOF
+
+    mkdir -p "$STATE_DIR"
+    launchctl bootstrap "gui/$(id -u)" "$LAUNCH_AGENT" 2>/dev/null \
+        || launchctl load "$LAUNCH_AGENT"
+
+    echo "Installed launchd agent: $LAUNCH_AGENT"
+    echo "It will check every 5 minutes and email at most once per day."
+    echo
+    echo "Useful commands:"
+    echo "  $SCRIPT_PATH --status"
+    echo "  $SCRIPT_PATH --dry-run"
+    echo "  $SCRIPT_PATH --uninstall"
+}
+
+uninstall_agent() {
+    if [[ -f "$LAUNCH_AGENT" ]]; then
+        launchctl bootout "gui/$(id -u)/com.ram-altman" 2>/dev/null || true
+        launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
+        rm -f "$LAUNCH_AGENT"
+        echo "Removed launchd agent."
+    else
+        echo "No launchd agent found."
+    fi
+}
+
+print_help() {
+    cat <<EOF
+ram-altman — report unused Mac RAM to Sam Altman (jokingly)
+
+Usage:
+  ram-altman.sh              Log sample; email if due (once/day max)
+  ram-altman.sh --status     Show current RAM figures
+  ram-altman.sh --dry-run    Preview the email without sending
+  ram-altman.sh --setup      Interactive config + optional auto-run
+  ram-altman.sh --install    Install launchd job (needs config)
+  ram-altman.sh --uninstall  Remove launchd job
+  ram-altman.sh --help       Show this help
+
+Config file (optional): ~/.config/ram-altman/config
+  RAM_ALTMAN_TO=...
+  RAM_ALTMAN_FROM=...
+  RAM_ALTMAN_FROM_NAME=...
+  RAM_ALTMAN_THRESHOLD=10
+
+No config needed for --status or --dry-run.
+EOF
 }
 
 main() {
@@ -299,8 +384,20 @@ main() {
             render_message
             exit 0
             ;;
+        --setup)
+            do_setup
+            exit 0
+            ;;
+        --install)
+            install_agent
+            exit 0
+            ;;
+        --uninstall)
+            uninstall_agent
+            exit 0
+            ;;
         -h|--help)
-            sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'
+            print_help
             exit 0
             ;;
         "")
@@ -310,13 +407,11 @@ main() {
             ;;
     esac
 
-    [[ -n "$RECIPIENT" ]] || die "RECIPIENT is not set (export RAM_ALTMAN_TO=...)"
-    [[ -n "$SENDER" ]] || die "SENDER is not set (export RAM_ALTMAN_FROM=...)"
+    [[ -n "$RECIPIENT" ]] || die "no recipient set — run: $0 --setup"
+    [[ -n "$SENDER" ]] || die "no sender set — run: $0 --setup"
 
     mkdir -p "$STATE_DIR"
 
-    # Stop overlapping runs from both sending today's email.
-    # flock is optional (not present by default on macOS).
     if command -v flock > /dev/null; then
         exec 9> "$STATE_DIR/lock"
         flock -n 9 || exit 0
@@ -324,7 +419,6 @@ main() {
 
     read_memory
     log_sample
-
     is_over_threshold || exit 0
 
     local today last_sent
@@ -334,8 +428,6 @@ main() {
 
     compose_email
     send_email || die "email failed to send; will try again on the next run"
-
-    # Recorded only after a successful send, so a failure gets retried.
     echo "$today" > "$LAST_SENT_FILE"
 }
 
