@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
 #
 # ram-altman.sh - track RAM usage and, at most once a day, tell Sam Altman
-# when this PC has RAM to spare.
+# when this Mac has RAM to spare.
 #
 # Usage:
 #   ram-altman.sh            Log a sample and send the daily email if due
 #   ram-altman.sh --status   Print current memory figures and exit
 #   ram-altman.sh --dry-run  Print the email that would be sent and exit
 #
-# Cron (every 5 minutes):
+# Launchd / cron (every 5 minutes):
 #   */5 * * * * /path/to/ram-altman.sh
 #
-# How "used" is worked out:
-#   used = MemTotal - MemAvailable
+# How "used" is worked out on macOS:
+#   available ≈ (free + inactive + speculative + purgeable) pages
+#   used = total - available
 #
-#   MemAvailable is the kernel's own estimate of how much memory can be handed
-#   to new programs without swapping. It covers free memory plus the page cache
-#   and slab memory that can be reclaimed, so cached RAM does not count as used.
-#   It leaves out what can't really be reclaimed, such as tmpfs/shared memory,
-#   which makes it more accurate than simply adding "free" and "cached" together.
+#   This mirrors the spirit of Linux MemAvailable: memory the system can
+#   hand to new programs without swapping. Wired and active pages count
+#   as used; free/inactive/speculative/purgeable count as available.
 
 set -euo pipefail
 
@@ -29,14 +28,13 @@ SENDER_NAME="${RAM_ALTMAN_FROM_NAME:-}"    # Display name, optional
 THRESHOLD_PCT="${RAM_ALTMAN_THRESHOLD:-10}" # Email when available is above this
 # -----------------------------------------------------------------------------
 
-MEMINFO="${RAM_ALTMAN_MEMINFO:-/proc/meminfo}"
 STATE_DIR="${RAM_ALTMAN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ram-altman}"
 USAGE_LOG="$STATE_DIR/usage.csv"
 LAST_SENT_FILE="$STATE_DIR/last_sent"
 MAX_LOG_BYTES=$((10 * 1024 * 1024))   # Trim the log once it passes 10 MiB
 LOG_LINES_TO_KEEP=50000
 
-# cron's PATH often leaves out the directories sendmail lives in.
+# cron/launchd PATH often leaves out the directories sendmail lives in.
 export PATH="$PATH:/usr/sbin:/sbin"
 
 die() {
@@ -44,33 +42,77 @@ die() {
     exit 1
 }
 
+# Portable random integer 0..n-1 (no shuf required)
+rand_index() {
+    local n=$1
+    echo $(( RANDOM % n ))
+}
+
 # Sets: total_kb, available_kb, used_kb, free_kb, cache_kb, available_pct
 read_memory() {
-    [[ -r "$MEMINFO" ]] || die "cannot read $MEMINFO (this script needs Linux)"
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        die "this is the macOS port (ram-altman-mac). On Linux use the original: https://github.com/IainKay/ram-altman"
+    fi
 
-    read -r total_kb available_kb free_kb cache_kb < <(
-        awk '
-            /^MemTotal:/      { total = $2 }
-            /^MemFree:/       { free = $2 }
-            /^MemAvailable:/  { available = $2; has_available = 1 }
-            /^Buffers:/       { buffers = $2 }
-            /^Cached:/        { cached = $2 }
-            /^SReclaimable:/  { slab = $2 }
-            /^Shmem:/         { shmem = $2 }
-            END {
-                cache = buffers + cached + slab - shmem
-                if (cache < 0) cache = 0
-                # Kernels older than 3.14 have no MemAvailable, so estimate it.
-                if (!has_available) available = free + cache
-                if (available > total) available = total
-                print total + 0, available + 0, free + 0, cache + 0
-            }
-        ' "$MEMINFO"
-    )
+    # Total physical RAM in bytes → kilobytes
+    local total_bytes
+    total_bytes=$(sysctl -n hw.memsize 2>/dev/null) || die "cannot read hw.memsize"
+    total_kb=$(( total_bytes / 1024 ))
+    (( total_kb > 0 )) || die "hw.memsize returned zero"
 
-    (( total_kb > 0 )) || die "could not find MemTotal in $MEMINFO"
+    # Page size (usually 4096 on Intel, 16384 on Apple Silicon)
+    local page_size
+    page_size=$(pagesize 2>/dev/null || sysctl -n hw.pagesize)
+
+    # Parse vm_stat. Output lines look like:
+    #   Pages free:                               12345.
+    #   Pages inactive:                           67890.
+    local free_pages inactive_pages speculative_pages purgeable_pages
+    free_pages=0
+    inactive_pages=0
+    speculative_pages=0
+    purgeable_pages=0
+
+    while IFS= read -r line; do
+        case "$line" in
+            "Pages free:"*)
+                free_pages=${line##*: }
+                free_pages=${free_pages%.}
+                free_pages=${free_pages// /}
+                ;;
+            "Pages inactive:"*)
+                inactive_pages=${line##*: }
+                inactive_pages=${inactive_pages%.}
+                inactive_pages=${inactive_pages// /}
+                ;;
+            "Pages speculative:"*)
+                speculative_pages=${line##*: }
+                speculative_pages=${speculative_pages%.}
+                speculative_pages=${speculative_pages// /}
+                ;;
+            "Pages purgeable:"*)
+                purgeable_pages=${line##*: }
+                purgeable_pages=${purgeable_pages%.}
+                purgeable_pages=${purgeable_pages// /}
+                ;;
+        esac
+    done < <(vm_stat)
+
+    # Available ≈ memory that can be given to new processes without swapping
+    local available_pages
+    available_pages=$(( free_pages + inactive_pages + speculative_pages + purgeable_pages ))
+    available_kb=$(( available_pages * page_size / 1024 ))
+
+    # Safety: never claim more available than total
+    if (( available_kb > total_kb )); then
+        available_kb=$total_kb
+    fi
 
     used_kb=$(( total_kb - available_kb ))
+    free_kb=$(( free_pages * page_size / 1024 ))
+    # "Cache" display: reclaimable pages (inactive + speculative + purgeable)
+    cache_kb=$(( (inactive_pages + speculative_pages + purgeable_pages) * page_size / 1024 ))
+
     available_pct=$(awk -v a="$available_kb" -v t="$total_kb" \
         'BEGIN { printf "%.1f", a * 100 / t }')
 }
@@ -88,7 +130,7 @@ print_status() {
     printf 'Used:       %s\n' "$(to_gib "$used_kb")"
     printf 'Available:  %s (%s%%)\n' "$(to_gib "$available_kb")" "$available_pct"
     printf '  Free:     %s\n' "$(to_gib "$free_kb")"
-    printf '  Cache:    %s\n' "$(to_gib "$cache_kb")"
+    printf '  Reclaimable: %s\n' "$(to_gib "$cache_kb")"
 }
 
 log_sample() {
@@ -108,16 +150,27 @@ log_sample() {
 
 # Deals out every option once, in random order, before any can come up again.
 # Prints an index from 0 to count-1. A dry run changes nothing on disk.
+# Portable: no shuf required.
 pick() {
-    local name=$1 count=$2 bag last next
+    local name=$1 count=$2 bag last next i
     if [[ -n "${DRY_RUN:-}" ]]; then
-        echo $(( RANDOM % count ))
+        rand_index "$count"
         return
     fi
 
     bag="$STATE_DIR/bag_$name"
     if [[ ! -s "$bag" ]]; then
-        seq 0 $(( count - 1 )) | shuf > "$bag"
+        # Build a shuffled list of 0..count-1 using Fisher-Yates in bash
+        local -a indices=()
+        for (( i=0; i<count; i++ )); do indices[i]=$i; done
+        for (( i=count-1; i>0; i-- )); do
+            local j=$(( RANDOM % (i + 1) ))
+            local tmp=${indices[i]}
+            indices[i]=${indices[j]}
+            indices[j]=$tmp
+        done
+        printf '%s\n' "${indices[@]}" > "$bag"
+
         # Stop the last pick of the old round opening the new one.
         last=$(cat "$bag.last" 2>/dev/null || true)
         if [[ "$(head -n 1 "$bag")" == "$last" ]] && (( count > 1 )); then
@@ -132,7 +185,7 @@ pick() {
     echo "$next" > "$bag.last"
 
     # Covers the template lists being shortened after the bag was dealt.
-    (( next < count )) || next=$(( RANDOM % count ))
+    (( next < count )) || next=$(rand_index "$count")
     echo "$next"
 }
 
@@ -145,7 +198,7 @@ compose_email() {
     local subjects=(
         "Good news: we found some RAM"
         "Unused RAM detected in the wild"
-        "RAM sighting on my PC"
+        "RAM sighting on my Mac"
         "$available of RAM, just sitting there"
         "You missed a spot"
         "Daily RAM census: some survived"
@@ -154,8 +207,8 @@ compose_email() {
     )
 
     local bodies=(
-        "I'm writing to report that you appear to have missed some. This PC has $total of RAM and $available of it ($pct%) is currently available. I assume this is an oversight."
-        "A routine inspection of my PC found $available of unclaimed RAM out of $total. That's $pct% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it."
+        "I'm writing to report that you appear to have missed some. This Mac has $total of RAM and $available of it ($pct%) is currently available. I assume this is an oversight."
+        "A routine inspection of my Mac found $available of unclaimed RAM out of $total. That's $pct% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it."
         "Daily status report:
 
   Total RAM:     $total
@@ -163,11 +216,11 @@ compose_email() {
   Threat level:  someone at OpenAI might notice"
         "Even with every browser tab I own open, $available of my $total of RAM is still available. I'm as surprised as you are."
         "Please don't be alarmed, but there is $available of RAM on my desk that isn't in a data centre. That's $pct% of what's installed here, and as far as I can tell it has no plans today."
-        "Before you ask: yes, I counted the page cache as available. The kernel gives it back the moment anyone asks, which leaves $available of $total up for grabs."
-        "Today's forecast for my PC: clear skies, light workloads and $pct% available memory. Expect $available of the installed $total to stay idle through the evening."
+        "Before you ask: yes, I counted inactive and purgeable pages as available. The kernel gives them back the moment anyone asks, which leaves $available of $total up for grabs."
+        "Today's forecast for my Mac: clear skies, light workloads and $pct% available memory. Expect $available of the installed $total to stay idle through the evening."
         "I hear RAM is hard to come by these days, so it feels a bit rude to be sitting on $available of it. Total installed: $total. It's not for sale, I just like knowing it's there."
-        "I have a confession. I have $available of RAM that I'm not using, which is $pct% of the $total in this PC. I've told nobody but you and a cron job."
-        "If $available of RAM sits idle in a PC and nobody allocates it, does it still count as capacity? Asking on behalf of the $pct% of my memory with nothing to do."
+        "I have a confession. I have $available of RAM that I'm not using, which is $pct% of the $total in this Mac. I've told nobody but you and a launchd job."
+        "If $available of RAM sits idle in a Mac and nobody allocates it, does it still count as capacity? Asking on behalf of the $pct% of my memory with nothing to do."
     )
 
     local signoffs=(
@@ -193,7 +246,7 @@ ${signoffs[$signoff_index]}
 ${SENDER_NAME:-A concerned RAM owner}
 
 --
-Sent automatically, at most once a day, by a small script on one PC.
+Sent automatically, at most once a day, by a small script on one Mac.
 Reply if you'd like it to stop."
 }
 
@@ -203,7 +256,7 @@ render_message() {
     printf 'From: %s\n' "$from"
     printf 'To: %s\n' "$RECIPIENT"
     printf 'Subject: %s\n' "$email_subject"
-    printf 'Date: %s\n' "$(date -R)"
+    printf 'Date: %s\n' "$(date -R 2>/dev/null || date '+%a, %d %b %Y %H:%M:%S %z')"
     printf 'MIME-Version: 1.0\n'
     printf 'Content-Type: text/plain; charset=UTF-8\n'
     printf 'Auto-Submitted: auto-generated\n'
@@ -219,6 +272,7 @@ send_email() {
         printf '%s\n' "$email_body" | mail -s "$email_subject" "$RECIPIENT"
     else
         echo 'ram-altman: no sendmail, msmtp or mail command found' >&2
+        echo '  (on macOS you can install msmtp via Homebrew: brew install msmtp)' >&2
         return 1
     fi
 }
@@ -246,7 +300,7 @@ main() {
             exit 0
             ;;
         -h|--help)
-            sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         "")
@@ -256,12 +310,13 @@ main() {
             ;;
     esac
 
-    [[ -n "$RECIPIENT" ]] || die "RECIPIENT is not set"
-    [[ -n "$SENDER" ]] || die "SENDER is not set"
+    [[ -n "$RECIPIENT" ]] || die "RECIPIENT is not set (export RAM_ALTMAN_TO=...)"
+    [[ -n "$SENDER" ]] || die "SENDER is not set (export RAM_ALTMAN_FROM=...)"
 
     mkdir -p "$STATE_DIR"
 
     # Stop overlapping runs from both sending today's email.
+    # flock is optional (not present by default on macOS).
     if command -v flock > /dev/null; then
         exec 9> "$STATE_DIR/lock"
         flock -n 9 || exit 0
