@@ -1,10 +1,10 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 5.7
 import PackageDescription
 
 let package = Package(
     name: "RamAltman",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v10_13)
     ],
     products: [
         .executable(name: "RamAltman", targets: ["RamAltman"])

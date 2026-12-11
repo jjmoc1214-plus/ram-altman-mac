@@ -4,15 +4,12 @@
 
 macOS port of the original [Ram-Altman](https://github.com/IainKay/ram-altman).
 
-[![Website: ram-altman.lol](https://img.shields.io/badge/website-ram--altman.lol-0f5a43)](https://ram-altman.lol)
-![Emails: 1 per day](https://img.shields.io/badge/emails-1%20per%20day-blue)
-![Works on macOS](https://img.shields.io/badge/works%20on-macOS-black)
+| Version | Minimum OS |
+|--------|------------|
+| **CLI** (`ram-altman.sh`) | **OS X 10.9 Mavericks** and later |
+| **GUI** (`gui/`) | **macOS 10.13 High Sierra** and later |
 
-There is RAM in your Mac. Just sitting there. Being personal.
-
-Sam Altman once called that “quite terrible” from a global allocation perspective. This script politely emails him about it — at most once a day.
-
-## Quick start (30 seconds)
+## CLI — Quick start
 
 ```bash
 git clone https://github.com/jjmoc1214-plus/ram-altman-mac.git
@@ -21,64 +18,26 @@ chmod +x ram-altman.sh
 
 ./ram-altman.sh --status     # your real RAM numbers
 ./ram-altman.sh --dry-run    # preview a joke email (no sending)
+./ram-altman.sh --setup      # config + optional daily launchd job
 ```
 
-That’s it for trying it. No config required.
+No config needed for `--status` or `--dry-run`.
 
-## Make it run automatically
+## GUI — Dummy-proof app
+
+A separate AppKit app (does **not** use the CLI):
 
 ```bash
-./ram-altman.sh --setup
+cd gui
+open Package.swift   # Xcode → My Mac → Run
 ```
 
-It will ask for:
+See [gui/README.md](gui/README.md).
 
-1. Recipient email  
-2. Your From address  
-3. Optional name  
-4. Whether to install a launchd job (checks every 5 minutes, emails at most once per day)
+## Requirements notes
 
-Config is saved to `~/.config/ram-altman/config`.
-
-### Useful commands
-
-| Command | What it does |
-|--------|----------------|
-| `./ram-altman.sh --status` | Show current RAM |
-| `./ram-altman.sh --dry-run` | Preview email, send nothing |
-| `./ram-altman.sh --setup` | Interactive config + optional auto-run |
-| `./ram-altman.sh --install` | Install launchd job only |
-| `./ram-altman.sh --uninstall` | Remove launchd job |
-| `./ram-altman.sh` | Log + send if due |
-
-## Sending real emails
-
-You need a working outbound mail command on the Mac:
-
-```bash
-brew install msmtp   # recommended
-# then set up ~/.msmtprc with your SMTP details
-```
-
-`sendmail` or the system `mail` command also work if you already have them.
-
-**Please be a good neighbour:** one email a day is a joke; thousands is not. Use your own real address, and stop if asked.
-
-## How “available” is calculated
-
-```text
-available ≈ (free + inactive + speculative + purgeable) pages × page size
-used = total physical RAM − available
-```
-
-Same idea as Linux `MemAvailable`: memory the system can give to new programs without swapping.
-
-## FAQ
-
-**Does this help the DRAM shortage?** No.  
-**Is it serious?** The memory math is. The emails aren’t.  
-**Linux?** Use the original: https://github.com/IainKay/ram-altman  
-**See sample emails without installing?** https://ram-altman.lol
+- **CLI** stays on `/bin/bash` 3.2-style syntax so it runs on OS X 10.9+.
+- **GUI** uses AppKit (not SwiftUI) so the deployment target can be macOS 10.13 High Sierra.
 
 ## License
 

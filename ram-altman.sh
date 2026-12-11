@@ -3,16 +3,20 @@
 # ram-altman.sh - track RAM usage and, at most once a day, tell Sam Altman
 # when this Mac has RAM to spare.
 #
+# Requires: OS X 10.9 Mavericks or later (bash 3.2-compatible).
+#
 # Quick start:
 #   ./ram-altman.sh --status
 #   ./ram-altman.sh --dry-run
-#   ./ram-altman.sh --setup          # interactive config + optional launchd
+#   ./ram-altman.sh --setup
 #
-# How "used" is worked out on macOS:
-#   available ≈ (free + inactive + speculative + purgeable) pages
-#   used = total - available
+# available ≈ (free + inactive + speculative + purgeable) pages
+# used = total - available
 
-set -euo pipefail
+set -e
+set -u
+# pipefail is available on bash 3.2 (OS X 10.9+)
+set -o pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ram-altman"
@@ -26,10 +30,9 @@ LOG_LINES_TO_KEEP=50000
 
 export PATH="$PATH:/usr/sbin:/sbin"
 
-# Load config file if present (env vars still win)
-if [[ -f "$CONFIG_FILE" ]]; then
+if [ -f "$CONFIG_FILE" ]; then
     # shellcheck disable=SC1090
-    source "$CONFIG_FILE"
+    . "$CONFIG_FILE"
 fi
 
 RECIPIENT="${RAM_ALTMAN_TO:-}"
@@ -42,41 +45,75 @@ die() {
     exit 1
 }
 
+# OS X 10.9+ check (Darwin 13 = Mavericks)
+require_os() {
+    [ "$(uname -s)" = "Darwin" ] || die "this is the macOS port. On Linux use: https://github.com/IainKay/ram-altman"
+    local major
+    major=$(uname -r | cut -d. -f1)
+    # Darwin 13 == OS X 10.9
+    if [ "$major" -lt 13 ] 2>/dev/null; then
+        die "OS X 10.9 Mavericks or later required (this Mac reports Darwin $major)"
+    fi
+}
+
 rand_index() {
     echo $(( RANDOM % $1 ))
 }
 
-read_memory() {
-    if [[ "$(uname -s)" != "Darwin" ]]; then
-        die "this is the macOS port. On Linux use: https://github.com/IainKay/ram-altman"
-    fi
+# Strip trailing dot and spaces from vm_stat numbers (bash 3.2 safe)
+page_count() {
+    # $1 = full vm_stat line
+    local n
+    n=$(echo "$1" | awk -F: '{print $2}' | tr -d ' .')
+    echo "${n:-0}"
+}
 
-    local total_bytes
+read_memory() {
+    require_os
+
+    local total_bytes page_size
     total_bytes=$(sysctl -n hw.memsize 2>/dev/null) || die "cannot read hw.memsize"
     total_kb=$(( total_bytes / 1024 ))
-    (( total_kb > 0 )) || die "hw.memsize returned zero"
+    [ "$total_kb" -gt 0 ] || die "hw.memsize returned zero"
 
-    local page_size
     page_size=$(pagesize 2>/dev/null || sysctl -n hw.pagesize)
+    [ -n "$page_size" ] || page_size=4096
 
-    local free_pages=0 inactive_pages=0 speculative_pages=0 purgeable_pages=0
+    # Avoid process substitution (< <(...)) for maximum 10.9 safety:
+    # write vm_stat to a temp file, then read it.
+    local tmp free_pages inactive_pages speculative_pages purgeable_pages line
+    tmp=$(mktemp "${TMPDIR:-/tmp}/ram-altman.XXXXXX") || die "mktemp failed"
+    vm_stat > "$tmp" || { rm -f "$tmp"; die "vm_stat failed"; }
 
-    while IFS= read -r line; do
+    free_pages=0
+    inactive_pages=0
+    speculative_pages=0
+    purgeable_pages=0
+
+    while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             "Pages free:"*)
-                free_pages=${line##*: }; free_pages=${free_pages%.}; free_pages=${free_pages// /} ;;
+                free_pages=$(page_count "$line")
+                ;;
             "Pages inactive:"*)
-                inactive_pages=${line##*: }; inactive_pages=${inactive_pages%.}; inactive_pages=${inactive_pages// /} ;;
+                inactive_pages=$(page_count "$line")
+                ;;
             "Pages speculative:"*)
-                speculative_pages=${line##*: }; speculative_pages=${speculative_pages%.}; speculative_pages=${speculative_pages// /} ;;
+                speculative_pages=$(page_count "$line")
+                ;;
             "Pages purgeable:"*)
-                purgeable_pages=${line##*: }; purgeable_pages=${purgeable_pages%.}; purgeable_pages=${purgeable_pages// /} ;;
+                purgeable_pages=$(page_count "$line")
+                ;;
         esac
-    done < <(vm_stat)
+    done < "$tmp"
+    rm -f "$tmp"
 
-    local available_pages=$(( free_pages + inactive_pages + speculative_pages + purgeable_pages ))
+    local available_pages
+    available_pages=$(( free_pages + inactive_pages + speculative_pages + purgeable_pages ))
     available_kb=$(( available_pages * page_size / 1024 ))
-    if (( available_kb > total_kb )); then available_kb=$total_kb; fi
+    if [ "$available_kb" -gt "$total_kb" ]; then
+        available_kb=$total_kb
+    fi
 
     used_kb=$(( total_kb - available_kb ))
     free_kb=$(( free_pages * page_size / 1024 ))
@@ -89,7 +126,7 @@ to_gib() {
 }
 
 is_over_threshold() {
-    (( available_kb * 100 > THRESHOLD_PCT * total_kb ))
+    [ $(( available_kb * 100 )) -gt $(( THRESHOLD_PCT * total_kb )) ]
 }
 
 print_status() {
@@ -102,38 +139,49 @@ print_status() {
 
 log_sample() {
     mkdir -p "$STATE_DIR"
-    [[ -f "$USAGE_LOG" ]] || echo 'timestamp,total_kb,used_kb,available_kb,available_pct' > "$USAGE_LOG"
+    if [ ! -f "$USAGE_LOG" ]; then
+        echo 'timestamp,total_kb,used_kb,available_kb,available_pct' > "$USAGE_LOG"
+    fi
     printf '%s,%s,%s,%s,%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
         "$total_kb" "$used_kb" "$available_kb" "$available_pct" >> "$USAGE_LOG"
 
-    if (( $(wc -c < "$USAGE_LOG") > MAX_LOG_BYTES )); then
+    if [ "$(wc -c < "$USAGE_LOG")" -gt "$MAX_LOG_BYTES" ]; then
         { head -n 1 "$USAGE_LOG"; tail -n "$LOG_LINES_TO_KEEP" "$USAGE_LOG"; } > "$USAGE_LOG.tmp"
         mv "$USAGE_LOG.tmp" "$USAGE_LOG"
     fi
 }
 
 pick() {
-    local name=$1 count=$2 bag last next i
-    if [[ -n "${DRY_RUN:-}" ]]; then
+    local name=$1 count=$2 bag last next i j tmp
+    if [ -n "${DRY_RUN:-}" ]; then
         rand_index "$count"
         return
     fi
 
     mkdir -p "$STATE_DIR"
     bag="$STATE_DIR/bag_$name"
-    if [[ ! -s "$bag" ]]; then
-        local -a indices=()
-        for (( i=0; i<count; i++ )); do indices[i]=$i; done
-        for (( i=count-1; i>0; i-- )); do
-            local j=$(( RANDOM % (i + 1) ))
-            local tmp=${indices[i]}
-            indices[i]=${indices[j]}
-            indices[j]=$tmp
+    if [ ! -s "$bag" ]; then
+        # Fisher-Yates with a plain list file (bash 3.2 friendly)
+        : > "$bag.tmp"
+        i=0
+        while [ "$i" -lt "$count" ]; do
+            echo "$i" >> "$bag.tmp"
+            i=$(( i + 1 ))
         done
-        printf '%s\n' "${indices[@]}" > "$bag"
+        # Shuffle by repeatedly picking a random remaining line
+        : > "$bag"
+        while [ -s "$bag.tmp" ]; do
+            local lines pick_n
+            lines=$(wc -l < "$bag.tmp" | tr -d ' ')
+            pick_n=$(( RANDOM % lines + 1 ))
+            next=$(sed -n "${pick_n}p" "$bag.tmp")
+            echo "$next" >> "$bag"
+            sed -i '' "${pick_n}d" "$bag.tmp" 2>/dev/null || sed -i "${pick_n}d" "$bag.tmp"
+        done
+        rm -f "$bag.tmp"
 
         last=$(cat "$bag.last" 2>/dev/null || true)
-        if [[ "$(head -n 1 "$bag")" == "$last" ]] && (( count > 1 )); then
+        if [ "$(head -n 1 "$bag")" = "$last" ] && [ "$count" -gt 1 ]; then
             { tail -n +2 "$bag"; head -n 1 "$bag"; } > "$bag.tmp"
             mv "$bag.tmp" "$bag"
         fi
@@ -143,7 +191,9 @@ pick() {
     tail -n +2 "$bag" > "$bag.tmp"
     mv "$bag.tmp" "$bag"
     echo "$next" > "$bag.last"
-    (( next < count )) || next=$(rand_index "$count")
+    if [ "$next" -ge "$count" ] 2>/dev/null; then
+        next=$(rand_index "$count")
+    fi
     echo "$next"
 }
 
@@ -153,54 +203,55 @@ compose_email() {
     available=$(to_gib "$available_kb")
     pct=$available_pct
 
-    local subjects=(
-        "Good news: we found some RAM"
-        "Unused RAM detected in the wild"
-        "RAM sighting on my Mac"
-        "$available of RAM, just sitting there"
-        "You missed a spot"
-        "Daily RAM census: some survived"
-        "$pct% of my RAM remains at large"
-        "Still not all of it, I'm afraid"
-    )
+    # bash 3.2: arrays OK; avoid mapfile / declare -A
+    local subjects_0 subjects_1 subjects_2 subjects_3 subjects_4 subjects_5 subjects_6 subjects_7
+    subjects_0="Good news: we found some RAM"
+    subjects_1="Unused RAM detected in the wild"
+    subjects_2="RAM sighting on my Mac"
+    subjects_3="$available of RAM, just sitting there"
+    subjects_4="You missed a spot"
+    subjects_5="Daily RAM census: some survived"
+    subjects_6="$pct% of my RAM remains at large"
+    subjects_7="Still not all of it, I'm afraid"
 
-    local bodies=(
-        "I'm writing to report that you appear to have missed some. This Mac has $total of RAM and $available of it ($pct%) is currently available. I assume this is an oversight."
-        "A routine inspection of my Mac found $available of unclaimed RAM out of $total. That's $pct% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it."
-        "Daily status report:
+    local bodies_0 bodies_1 bodies_2 bodies_3 bodies_4 bodies_5 bodies_6 bodies_7 bodies_8 bodies_9
+    bodies_0="I'm writing to report that you appear to have missed some. This Mac has $total of RAM and $available of it ($pct%) is currently available. I assume this is an oversight."
+    bodies_1="A routine inspection of my Mac found $available of unclaimed RAM out of $total. That's $pct% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it."
+    bodies_2="Daily status report:
 
   Total RAM:     $total
   Available:     $available ($pct%)
   Threat level:  someone at OpenAI might notice"
-        "Even with every browser tab I own open, $available of my $total of RAM is still available. I'm as surprised as you are."
-        "Please don't be alarmed, but there is $available of RAM on my desk that isn't in a data centre. That's $pct% of what's installed here, and as far as I can tell it has no plans today."
-        "Before you ask: yes, I counted inactive and purgeable pages as available. The kernel gives them back the moment anyone asks, which leaves $available of $total up for grabs."
-        "Today's forecast for my Mac: clear skies, light workloads and $pct% available memory. Expect $available of the installed $total to stay idle through the evening."
-        "I hear RAM is hard to come by these days, so it feels a bit rude to be sitting on $available of it. Total installed: $total. It's not for sale, I just like knowing it's there."
-        "I have a confession. I have $available of RAM that I'm not using, which is $pct% of the $total in this Mac. I've told nobody but you and a launchd job."
-        "If $available of RAM sits idle in a Mac and nobody allocates it, does it still count as capacity? Asking on behalf of the $pct% of my memory with nothing to do."
-    )
+    bodies_3="Even with every browser tab I own open, $available of my $total of RAM is still available. I'm as surprised as you are."
+    bodies_4="Please don't be alarmed, but there is $available of RAM on my desk that isn't in a data centre. That's $pct% of what's installed here, and as far as I can tell it has no plans today."
+    bodies_5="Before you ask: yes, I counted inactive and purgeable pages as available. The kernel gives them back the moment anyone asks, which leaves $available of $total up for grabs."
+    bodies_6="Today's forecast for my Mac: clear skies, light workloads and $pct% available memory. Expect $available of the installed $total to stay idle through the evening."
+    bodies_7="I hear RAM is hard to come by these days, so it feels a bit rude to be sitting on $available of it. Total installed: $total. It's not for sale, I just like knowing it's there."
+    bodies_8="I have a confession. I have $available of RAM that I'm not using, which is $pct% of the $total in this Mac. I've told nobody but you and a launchd job."
+    bodies_9="If $available of RAM sits idle in a Mac and nobody allocates it, does it still count as capacity? Asking on behalf of the $pct% of my memory with nothing to do."
 
-    local signoffs=(
-        "Yours in abundance,"
-        "Regards from the last free RAM in the county,"
-        "Hoarding responsibly,"
-        "Stay allocated,"
-        "Yours, with memory to spare,"
-        "Kind regards,"
-    )
+    local signoffs_0 signoffs_1 signoffs_2 signoffs_3 signoffs_4 signoffs_5
+    signoffs_0="Yours in abundance,"
+    signoffs_1="Regards from the last free RAM in the county,"
+    signoffs_2="Hoarding responsibly,"
+    signoffs_3="Stay allocated,"
+    signoffs_4="Yours, with memory to spare,"
+    signoffs_5="Kind regards,"
 
     local subject_index body_index signoff_index
-    subject_index=$(pick subject "${#subjects[@]}")
-    body_index=$(pick body "${#bodies[@]}")
-    signoff_index=$(pick signoff "${#signoffs[@]}")
+    subject_index=$(pick subject 8)
+    body_index=$(pick body 10)
+    signoff_index=$(pick signoff 6)
 
-    email_subject=${subjects[$subject_index]}
+    eval "email_subject=\$subjects_$subject_index"
+    eval "local body_text=\$bodies_$body_index"
+    eval "local sign_text=\$signoffs_$signoff_index"
+
     email_body="Hi Sam,
 
-${bodies[$body_index]}
+${body_text}
 
-${signoffs[$signoff_index]}
+${sign_text}
 ${SENDER_NAME:-A concerned RAM owner}
 
 --
@@ -210,11 +261,14 @@ Reply if you'd like it to stop."
 
 render_message() {
     local from=$SENDER
-    [[ -n "$SENDER_NAME" ]] && from="$SENDER_NAME <$SENDER>"
+    if [ -n "$SENDER_NAME" ]; then
+        from="$SENDER_NAME <$SENDER>"
+    fi
     printf 'From: %s\n' "$from"
     printf 'To: %s\n' "$RECIPIENT"
     printf 'Subject: %s\n' "$email_subject"
-    printf 'Date: %s\n' "$(date -R 2>/dev/null || date '+%a, %d %b %Y %H:%M:%S %z')"
+    # date -R is not reliable on all 10.9 installs; always have a fallback
+    printf 'Date: %s\n' "$(date '+%a, %d %b %Y %H:%M:%S %z' 2>/dev/null || date)"
     printf 'MIME-Version: 1.0\n'
     printf 'Content-Type: text/plain; charset=UTF-8\n'
     printf 'Auto-Submitted: auto-generated\n'
@@ -222,11 +276,11 @@ render_message() {
 }
 
 send_email() {
-    if command -v sendmail > /dev/null; then
+    if command -v sendmail >/dev/null 2>&1; then
         render_message | sendmail -t -i
-    elif command -v msmtp > /dev/null; then
+    elif command -v msmtp >/dev/null 2>&1; then
         render_message | msmtp -t
-    elif command -v mail > /dev/null; then
+    elif command -v mail >/dev/null 2>&1; then
         printf '%s\n' "$email_body" | mail -s "$email_subject" "$RECIPIENT"
     else
         echo 'ram-altman: no sendmail, msmtp or mail command found' >&2
@@ -242,7 +296,7 @@ do_setup() {
 
     mkdir -p "$CONFIG_DIR"
 
-    local to from name threshold
+    local to from name threshold answer
     printf "Email recipient (To): "
     read -r to
     printf "Your email (From): "
@@ -251,13 +305,15 @@ do_setup() {
     read -r name
     printf "Threshold %% available before emailing [10]: "
     read -r threshold
-    threshold=${threshold:-10}
+    if [ -z "$threshold" ]; then
+        threshold=10
+    fi
 
-    [[ -n "$to" ]] || die "recipient is required"
-    [[ -n "$from" ]] || die "from address is required"
+    [ -n "$to" ] || die "recipient is required"
+    [ -n "$from" ] || die "from address is required"
 
     cat > "$CONFIG_FILE" <<EOF
-# Ram-Altman config (~/.config/ram-altman/config)
+# Ram-Altman config
 RAM_ALTMAN_TO="$to"
 RAM_ALTMAN_FROM="$from"
 RAM_ALTMAN_FROM_NAME="$name"
@@ -269,25 +325,25 @@ EOF
 
     printf "Install a launchd job to run every 5 minutes? [y/N] "
     read -r answer
-    if [[ "$answer" =~ ^[Yy]$ ]]; then
-        install_agent
-    else
-        echo
-        echo "Done. Try:"
-        echo "  $SCRIPT_PATH --status"
-        echo "  $SCRIPT_PATH --dry-run"
-        echo "  $SCRIPT_PATH            # send for real (once/day max)"
-    fi
+    case "$answer" in
+        y|Y|yes|YES) install_agent ;;
+        *)
+            echo
+            echo "Done. Try:"
+            echo "  $SCRIPT_PATH --status"
+            echo "  $SCRIPT_PATH --dry-run"
+            echo "  $SCRIPT_PATH"
+            ;;
+    esac
 }
 
 install_agent() {
-    [[ -f "$CONFIG_FILE" ]] || die "run --setup first (no config found)"
+    [ -f "$CONFIG_FILE" ] || die "run --setup first (no config found)"
 
     mkdir -p "$HOME/Library/LaunchAgents"
+    mkdir -p "$STATE_DIR"
 
-    # Unload existing if present
-    if [[ -f "$LAUNCH_AGENT" ]]; then
-        launchctl bootout "gui/$(id -u)/com.ram-altman" 2>/dev/null || true
+    if [ -f "$LAUNCH_AGENT" ]; then
         launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
     fi
 
@@ -315,22 +371,15 @@ install_agent() {
 </plist>
 EOF
 
-    mkdir -p "$STATE_DIR"
-    launchctl bootstrap "gui/$(id -u)" "$LAUNCH_AGENT" 2>/dev/null \
-        || launchctl load "$LAUNCH_AGENT"
+    # 10.9-compatible load (bootstrap is newer)
+    launchctl load "$LAUNCH_AGENT"
 
     echo "Installed launchd agent: $LAUNCH_AGENT"
-    echo "It will check every 5 minutes and email at most once per day."
-    echo
-    echo "Useful commands:"
-    echo "  $SCRIPT_PATH --status"
-    echo "  $SCRIPT_PATH --dry-run"
-    echo "  $SCRIPT_PATH --uninstall"
+    echo "Checks every 5 minutes; emails at most once per day."
 }
 
 uninstall_agent() {
-    if [[ -f "$LAUNCH_AGENT" ]]; then
-        launchctl bootout "gui/$(id -u)/com.ram-altman" 2>/dev/null || true
+    if [ -f "$LAUNCH_AGENT" ]; then
         launchctl unload "$LAUNCH_AGENT" 2>/dev/null || true
         rm -f "$LAUNCH_AGENT"
         echo "Removed launchd agent."
@@ -343,6 +392,8 @@ print_help() {
     cat <<EOF
 ram-altman — report unused Mac RAM to Sam Altman (jokingly)
 
+Requires OS X 10.9 Mavericks or later.
+
 Usage:
   ram-altman.sh              Log sample; email if due (once/day max)
   ram-altman.sh --status     Show current RAM figures
@@ -353,11 +404,6 @@ Usage:
   ram-altman.sh --help       Show this help
 
 Config file (optional): ~/.config/ram-altman/config
-  RAM_ALTMAN_TO=...
-  RAM_ALTMAN_FROM=...
-  RAM_ALTMAN_FROM_NAME=...
-  RAM_ALTMAN_THRESHOLD=10
-
 No config needed for --status or --dry-run.
 EOF
 }
@@ -407,12 +453,12 @@ main() {
             ;;
     esac
 
-    [[ -n "$RECIPIENT" ]] || die "no recipient set — run: $0 --setup"
-    [[ -n "$SENDER" ]] || die "no sender set — run: $0 --setup"
+    [ -n "$RECIPIENT" ] || die "no recipient set — run: $0 --setup"
+    [ -n "$SENDER" ] || die "no sender set — run: $0 --setup"
 
     mkdir -p "$STATE_DIR"
 
-    if command -v flock > /dev/null; then
+    if command -v flock >/dev/null 2>&1; then
         exec 9> "$STATE_DIR/lock"
         flock -n 9 || exit 0
     fi
@@ -422,9 +468,9 @@ main() {
     is_over_threshold || exit 0
 
     local today last_sent
-    today=$(date +%F)
+    today=$(date +%Y-%m-%d)
     last_sent=$(cat "$LAST_SENT_FILE" 2>/dev/null || true)
-    [[ "$last_sent" != "$today" ]] || exit 0
+    [ "$last_sent" != "$today" ] || exit 0
 
     compose_email
     send_email || die "email failed to send; will try again on the next run"

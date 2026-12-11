@@ -1,7 +1,7 @@
 import Foundation
 
 enum EmailComposer {
-    struct Draft: Equatable {
+    struct Draft {
         var subject: String
         var body: String
     }
@@ -26,13 +26,7 @@ enum EmailComposer {
         let bodies = [
             "I'm writing to report that you appear to have missed some. This Mac has \(total) of RAM and \(available) of it (\(pct)%) is currently available. I assume this is an oversight.",
             "A routine inspection of my Mac found \(available) of unclaimed RAM out of \(total). That's \(pct)% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it.",
-            """
-            Daily status report:
-
-              Total RAM:     \(total)
-              Available:     \(available) (\(pct)%)
-              Threat level:  someone at OpenAI might notice
-            """,
+            "Daily status report:\n\n  Total RAM:     \(total)\n  Available:     \(available) (\(pct)%)\n  Threat level:  someone at OpenAI might notice",
             "Even with every browser tab I own open, \(available) of my \(total) of RAM is still available. I'm as surprised as you are.",
             "Please don't be alarmed, but there is \(available) of RAM on my desk that isn't in a data centre. That's \(pct)% of what's installed here, and as far as I can tell it has no plans today.",
             "Before you ask: yes, I counted inactive and purgeable pages as available. The kernel gives them back the moment anyone asks, which leaves \(available) of \(total) up for grabs.",
@@ -51,22 +45,11 @@ enum EmailComposer {
             "Kind regards,"
         ]
 
-        let subject = subjects.randomElement()!
-        let bodyCore = bodies.randomElement()!
-        let signoff = signoffs.randomElement()!
+        let subject = subjects[Int(arc4random_uniform(UInt32(subjects.count)))]
+        let bodyCore = bodies[Int(arc4random_uniform(UInt32(bodies.count)))]
+        let signoff = signoffs[Int(arc4random_uniform(UInt32(signoffs.count)))]
 
-        let body = """
-        Hi Sam,
-
-        \(bodyCore)
-
-        \(signoff)
-        \(name)
-
-        --
-        Sent automatically, at most once a day, by a small app on one Mac.
-        Reply if you'd like it to stop.
-        """
+        let body = "Hi Sam,\n\n\(bodyCore)\n\n\(signoff)\n\(name)\n\n--\nSent automatically, at most once a day, by a small app on one Mac.\nReply if you'd like it to stop."
 
         return Draft(subject: subject, body: body)
     }
