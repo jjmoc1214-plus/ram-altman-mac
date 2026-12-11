@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # ram-altman.sh - track RAM usage and, at most once a day, tell Sam Altman
-# when this ancient Mac has RAM to spare.
+# when this Mac has RAM to spare.
 #
 # Usage:
 #   ram-altman.sh            Log a sample and send the daily email if due
@@ -198,7 +198,7 @@ compose_email() {
     local subjects=(
         "Good news: we found some RAM"
         "Unused RAM detected in the wild"
-        "RAM sighting on my ancient Mac"
+        "RAM sighting on my Mac"
         "$available of RAM, just sitting there"
         "You missed a spot"
         "Daily RAM census: some survived"
@@ -207,8 +207,8 @@ compose_email() {
     )
 
     local bodies=(
-        "I'm writing to report that you appear to have missed some. This ancient Mac has $total of RAM and $available of it ($pct%) is currently available. I assume this is an oversight."
-        "A routine inspection of my ancient Mac found $available of unclaimed RAM out of $total. That's $pct% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it."
+        "I'm writing to report that you appear to have missed some. This Mac has $total of RAM and $available of it ($pct%) is currently available. I assume this is an oversight."
+        "A routine inspection of my Mac found $available of unclaimed RAM out of $total. That's $pct% of the machine doing absolutely nothing. I thought you'd want to know before someone tries to train something on it."
         "Daily status report:
 
   Total RAM:     $total
@@ -217,10 +217,10 @@ compose_email() {
         "Even with every browser tab I own open, $available of my $total of RAM is still available. I'm as surprised as you are."
         "Please don't be alarmed, but there is $available of RAM on my desk that isn't in a data centre. That's $pct% of what's installed here, and as far as I can tell it has no plans today."
         "Before you ask: yes, I counted inactive and purgeable pages as available. The kernel gives them back the moment anyone asks, which leaves $available of $total up for grabs."
-        "Today's forecast for my ancient Mac: clear skies, light workloads and $pct% available memory. Expect $available of the installed $total to stay idle through the evening."
+        "Today's forecast for my Mac: clear skies, light workloads and $pct% available memory. Expect $available of the installed $total to stay idle through the evening."
         "I hear RAM is hard to come by these days, so it feels a bit rude to be sitting on $available of it. Total installed: $total. It's not for sale, I just like knowing it's there."
-        "I have a confession. I have $available of RAM that I'm not using, which is $pct% of the $total in this ancient Mac. I've told nobody but you and a launchd job."
-        "If $available of RAM sits idle in an ancient Mac and nobody allocates it, does it still count as capacity? Asking on behalf of the $pct% of my memory with nothing to do."
+        "I have a confession. I have $available of RAM that I'm not using, which is $pct% of the $total in this Mac. I've told nobody but you and a launchd job."
+        "If $available of RAM sits idle in a Mac and nobody allocates it, does it still count as capacity? Asking on behalf of the $pct% of my memory with nothing to do."
     )
 
     local signoffs=(
@@ -246,7 +246,7 @@ ${signoffs[$signoff_index]}
 ${SENDER_NAME:-A concerned RAM owner}
 
 --
-Sent automatically, at most once a day, by a small script on one ancient Mac.
+Sent automatically, at most once a day, by a small script on one Mac.
 Reply if you'd like it to stop."
 }
 
