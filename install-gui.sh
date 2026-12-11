@@ -1,6 +1,5 @@
 #!/bin/bash
 # One-command dummy-proof GUI install for Ram-Altman.
-# Puts Ram-Altman.app in ~/Applications (or /Applications if writable).
 set -e
 
 REPO_RAW="https://raw.githubusercontent.com/jjmoc1214-plus/ram-altman-mac/main"
@@ -11,14 +10,11 @@ trap 'rm -rf "$TMP"' EXIT
 darwin_major=$(uname -r | cut -d. -f1)
 
 if [ "$darwin_major" -lt 17 ]; then
-  # Darwin 17 = 10.13 High Sierra
   echo "GUI requires macOS 10.13 High Sierra or later." >&2
-  echo "Use the CLI instead:" >&2
-  echo "  curl -fsSL $REPO_RAW/install-cli.sh | bash" >&2
+  echo "Use the CLI: curl -fsSL $REPO_RAW/install-cli.sh | bash" >&2
   exit 1
 fi
 
-# Pick variant label for docs / helper script range
 if [ "$darwin_major" -ge 25 ]; then
   RANGE="26-27"
 elif [ "$darwin_major" -ge 21 ]; then
@@ -29,11 +25,10 @@ fi
 
 echo "========================================"
 echo "  Ram-Altman GUI installer"
-echo "  macOS range: $RANGE  (Darwin $darwin_major)"
+echo "  range: $RANGE  (Darwin $darwin_major)"
 echo "========================================"
 echo
 
-# Destination
 if [ -w "/Applications" ] 2>/dev/null; then
   DEST="/Applications"
 else
@@ -41,15 +36,10 @@ else
   DEST="$HOME/Applications"
 fi
 
-# Also install matching CLI helper into the app bundle Resources
-CLI_REL="cli/15-27/ram-altman.sh"
+CLI_REL="cli/11-14/ram-altman.sh"
 if [ "$darwin_major" -lt 20 ]; then
-  if [ "$darwin_major" -ge 16 ]; then
-    CLI_REL="cli/10.12-10.15/ram-altman.sh"
-  else
-    CLI_REL="cli/10.9-10.11/ram-altman.sh"
-  fi
-elif [ "$darwin_major" -lt 24 ]; then
+  CLI_REL="cli/10.9-10.11/ram-altman.sh"
+elif [ "$darwin_major" -ge 24 ]; then
   CLI_REL="cli/11-14/ram-altman.sh"
 fi
 
@@ -63,49 +53,84 @@ fetch() {
   fi
 }
 
-# Build a double-clickable .app with AppleScript (no Xcode required)
 APP="$TMP/$APP_NAME"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 fetch "$CLI_REL" "$APP/Contents/Resources/ram-altman.sh"
 chmod +x "$APP/Contents/Resources/ram-altman.sh"
 
-# Wrapper executable: opens a tiny Cocoa-ish UI via osascript, calls CLI
+# Launcher: simple, logged, no fragile nested quoting
 cat > "$APP/Contents/MacOS/Ram-Altman" << 'WRAPPER'
 #!/bin/bash
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 DIR=$(cd "$(dirname "$0")/../Resources" && pwd)
 CLI="$DIR/ram-altman.sh"
+LOG="$HOME/Library/Logs/ram-altman-gui.log"
+mkdir -p "$(dirname "$LOG")"
 
-# Main menu — dummy-proof
-choice=$(osascript <<'APPLESCRIPT'
-set theChoice to button returned of (display dialog "Ram-Altman" & return & return & "Tell Sam about the RAM he missed." buttons {"Quit", "Settings", "Preview email", "Show RAM"} default button "Show RAM" with title "Ram-Altman")
-return theChoice
-APPLESCRIPT
-) || exit 0
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
-case "$choice" in
-  "Show RAM")
-    out=$("$CLI" --status 2>&1) || out="Could not read RAM."
-    osascript -e "display dialog \"$(echo "$out" | sed 's/\\/\\\\/g; s/"/\\"/g')\" buttons {\"OK\"} default button \"OK\" with title \"Your Mac RAM\""
-    exec "$0"
-    ;;
-  "Preview email")
-    out=$("$CLI" --dry-run 2>&1) || out="Could not build preview."
-    # Truncate very long text for dialog
-    short=$(echo "$out" | head -c 1500)
-    osascript -e "display dialog \"$(echo "$short" | sed 's/\\/\\\\/g; s/"/\\"/g')\" buttons {\"OK\"} default button \"OK\" with title \"Email preview (not sent)\""
-    exec "$0"
-    ;;
-  "Settings")
-    osascript <<'APPLESCRIPT'
-display dialog "Run this once in Terminal for full setup:" & return & return & "~/.local/bin/ram-altman --setup" & return & return & "Or install the CLI first:" & return & "curl -fsSL https://raw.githubusercontent.com/jjmoc1214-plus/ram-altman-mac/main/install-cli.sh | bash" buttons {"OK"} default button "OK" with title "Settings"
-APPLESCRIPT
-    exec "$0"
-    ;;
-  *)
-    exit 0
-    ;;
-esac
+log "launch"
+
+if [ ! -x "$CLI" ]; then
+  log "CLI missing: $CLI"
+  osascript -e 'display alert "Ram-Altman" message "Helper script is missing. Re-run install-gui.sh." as critical'
+  exit 1
+fi
+
+# Loop until Quit
+while true; do
+  choice=$(osascript <<'EOF' 2>>"$LOG"
+try
+  set theChoice to button returned of (display dialog "Tell Sam about the RAM he missed." with title "Ram-Altman" buttons {"Quit", "Settings", "Preview email", "Show RAM"} default button "Show RAM")
+  return theChoice
+on error number -128
+  return "Quit"
+end try
+EOF
+)
+  log "choice=$choice"
+
+  case "$choice" in
+    "Show RAM")
+      out=$("$CLI" --status 2>&1) || out="Could not read RAM:\n$out"
+      log "status ok"
+      # Write to temp file for reliable AppleScript read
+      tmp=$(mktemp "${TMPDIR:-/tmp}/ram-status.XXXXXX")
+      printf '%s\n' "$out" > "$tmp"
+      osascript <<EOF 2>>"$LOG"
+set p to POSIX file "$tmp"
+set t to read p as «class utf8»
+do shell script "rm -f '$tmp'"
+display dialog t with title "Your Mac RAM" buttons {"OK"} default button "OK"
+EOF
+      ;;
+    "Preview email")
+      out=$("$CLI" --dry-run 2>&1) || out="Could not build preview:\n$out"
+      tmp=$(mktemp "${TMPDIR:-/tmp}/ram-preview.XXXXXX")
+      printf '%s\n' "$out" | head -c 2000 > "$tmp"
+      osascript <<EOF 2>>"$LOG"
+set p to POSIX file "$tmp"
+set t to read p as «class utf8»
+do shell script "rm -f '$tmp'"
+display dialog t with title "Email preview (not sent)" buttons {"OK"} default button "OK"
+EOF
+      ;;
+    "Settings")
+      osascript <<'EOF' 2>>"$LOG"
+display dialog "For full email setup, open Terminal and run:" & return & return & "~/.local/bin/ram-altman --setup" & return & return & "If the CLI is not installed yet:" & return & "curl -fsSL https://raw.githubusercontent.com/jjmoc1214-plus/ram-altman-mac/main/install-cli.sh | bash" buttons {"OK"} default button "OK" with title "Settings"
+EOF
+      ;;
+    "Quit"|"")
+      log "quit"
+      exit 0
+      ;;
+    *)
+      log "unknown choice"
+      exit 0
+      ;;
+  esac
+done
 WRAPPER
 chmod +x "$APP/Contents/MacOS/Ram-Altman"
 
@@ -117,36 +142,54 @@ cat > "$APP/Contents/Info.plist" << EOF
   <key>CFBundleExecutable</key>
   <string>Ram-Altman</string>
   <key>CFBundleIdentifier</key>
-  <string>com.ram-altman.gui</string>
+  <string>lol.ram-altman.gui</string>
   <key>CFBundleName</key>
+  <string>Ram-Altman</string>
+  <key>CFBundleDisplayName</key>
   <string>Ram-Altman</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>1.1</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>10.13</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Ram-Altman shows simple dialogs for RAM status and email previews.</string>
 </dict>
 </plist>
 EOF
 
-# Install CLI helper to ~/.local/bin as well (Settings points at it)
-bash -c "$(curl -fsSL "$REPO_RAW/install-cli.sh" 2>/dev/null || true)" 2>/dev/null || true
+# PkgInfo helps Finder treat it as an app
+echo -n 'APPL????' > "$APP/Contents/PkgInfo"
+
+# Install CLI helper too
 if [ -n "$ROOT" ] && [ -f "$ROOT/install-cli.sh" ]; then
-  bash "$ROOT/install-cli.sh" 2>/dev/null || true
+  bash "$ROOT/install-cli.sh" || true
+else
+  curl -fsSL "$REPO_RAW/install-cli.sh" | bash || true
 fi
 
 rm -rf "$DEST/$APP_NAME"
 cp -R "$APP" "$DEST/$APP_NAME"
 
+# Clear quarantine + ad-hoc sign so Gatekeeper will open it
+xattr -cr "$DEST/$APP_NAME" 2>/dev/null || true
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep -s - "$DEST/$APP_NAME" 2>/dev/null || true
+fi
+
 echo
 echo "Installed: $DEST/$APP_NAME"
 echo
-echo "Open it from Finder (Applications) or run:"
+echo "Open with:"
 echo "  open \"$DEST/$APP_NAME\""
 echo
-echo "Buttons: Show RAM · Preview email · Settings · Quit"
+echo "If macOS still blocks it:"
+echo "  Right-click the app → Open → Open"
+echo
+echo "Logs (if something fails):"
+echo "  ~/Library/Logs/ram-altman-gui.log"
